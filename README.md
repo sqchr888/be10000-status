@@ -71,7 +71,10 @@ sh install.sh remove                # 卸载
 
 ## 兼容
 
-Xiaomi BE10000 + ImmortalWrt 25.12 / OpenWrt 24.10+（需 apk-tools），架构 aarch64_cortex-a53。
+Xiaomi BE10000 + ImmortalWrt 25.12+ / OpenWrt 25.12+（apk 包管理器），架构 aarch64_cortex-a53。
+- 25.12+（apk）：可用 apk 包安装，或直接跑一键安装脚本
+- 24.10 及更早（opkg）：请用一键安装脚本（脚本不依赖包管理器）
+
 其它固件 ubus 方法名不同时改 CGI 里对应 `ubus call` 一行即可。
 
 ## 许可
