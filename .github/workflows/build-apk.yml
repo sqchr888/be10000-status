@@ -1,0 +1,63 @@
+name: Build apk
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to attach the apk to'
+        required: true
+        default: 'v1.0.0'
+
+permissions:
+  contents: write
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build deps
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq build-essential flex bison gawk gettext \
+            libncurses5-dev python3 rsync file cpio unzip zlib1g-dev \
+            libssl-dev xz-utils zstd wget
+
+      - name: Download ImmortalWrt SDK
+        run: |
+          # 包名 PKGARCH:=all（纯 HTML/CGI 数据），与 CPU 架构无关。
+          # 必须用 25.12+ 的 SDK：24.10 及更早只产 ipk，不产 apk。
+          BASE=https://downloads.immortalwrt.org/releases/25.12.2/targets/x86/64
+          IDX=$(wget -qO- "$BASE/" | grep -oE 'immortalwrt-sdk-[^" ]+Linux-x86_64\.tar\.zst' | head -1)
+          echo "SDK: $IDX"
+          test -n "$IDX"
+          wget -q "$BASE/$IDX" -O sdk.tar.zst
+          mkdir -p sdk
+          zstd -dc sdk.tar.zst | tar xf - -C sdk --strip-components=1
+
+      - name: Prepare package
+        run: |
+          cd sdk
+          mkdir -p package/be10000-status
+          cp -r ../files ../Makefile package/be10000-status/
+
+      - name: Build package
+        run: |
+          cd sdk
+          make package/be10000-status/compile V=s
+
+      - name: Collect apk
+        run: |
+          mkdir -p out
+          find sdk/bin -name 'be10000-status*.apk' -exec cp {} out/ \;
+          ls -la out/
+          test -n "$(ls out/*.apk 2>/dev/null)"
+
+      - name: Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag || github.ref_name }}
+          files: out/*.apk

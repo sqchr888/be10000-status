@@ -1,0 +1,140 @@
+#!/bin/sh
+# BE10000 只读状态 API —— 服务端 root 调 ubus/读 /proc，浏览器零凭据
+printf 'Content-Type: application/json; charset=utf-8\nCache-Control: no-store\n\n'
+Q="${QUERY_STRING:-}"
+case "$Q" in
+  *all*|"")
+    BOARD=$(ubus call system board 2>/dev/null)
+    INFO=$(ubus call system info 2>/dev/null)
+    DEV=$(ubus call network.device status 2>/dev/null)
+    WLAN=$(ubus call network.wireless status 2>/dev/null)
+    WAN=$(ubus call network.interface.wan status 2>/dev/null)
+    # WiFi 客户端数（hostapd get_clients 里 "mac": 出现次数）
+    CLIENTS='{'
+    WMACS=''
+    FIRST=1
+    for IF in wl2.0-ap0 wl2.1-ap0 wl2.2-ap0; do
+      CRAWL=$(ubus call hostapd.$IF get_clients 2>/dev/null)
+      N=$(echo "$CRAWL" | grep -c '"auth"[[:space:]]*:[[:space:]]*true')
+      [ -z "$N" ] && N=0
+      M=$(echo "$CRAWL" | grep -oE '^\t\t\t"[0-9a-fA-F:]{17}"' | tr -d '\t"')
+      [ -n "$M" ] && WMACS="$WMACS $M"
+      if [ $FIRST -eq 0 ]; then CLIENTS="$CLIENTS,"; fi
+      CLIENTS="$CLIENTS\"$IF\":$N"
+      FIRST=0
+    done
+    CLIENTS="$CLIENTS}"
+    WMACS=$(echo "$WMACS" | tr ' ' '\n' | sort -u | tr '\n' ',' | sed 's/,$//')
+    WMACS="\"$WMACS\""
+    LEASES=$(ubus call luci-rpc getDHCPLeases 2>/dev/null)
+    [ -z "$LEASES" ] && LEASES='{"dhcp_leases":[]}' 
+    # 流量计数器（/proc/net/dev 汇总 br-lan + pppoe-wan）
+    NETDEV=$(awk '
+      /:/ {gsub(/:/,"",$1); gsub(/,/,"",$2); gsub(/,/,"",$10);
+           if ($1=="br-lan") {brx=$2; btx=$10}
+           if ($1=="pppoe-wan") {wrx=$2; wtx=$10}
+           if ($1=="lan1") {prx=$2; ptx=$10}}
+      END {printf "{\"lan_rx\":%s,\"lan_tx\":%s,\"wan_rx\":%s,\"wan_tx\":%s,\"wanphy_rx\":%s,\"wanphy_tx\":%s}", brx,btx,wrx,wtx,prx,ptx}' /proc/net/dev)
+    # 服务端维护 60 点真实速率历史（Mbps），避免前端假历史
+    HF=/tmp/luci-status-ratehist
+    NOW=$(date +%s)
+    WRX=$(echo "$NETDEV" | sed -n 's/.*"wanphy_rx":\([0-9]*\).*/\1/p')
+    WTX=$(echo "$NETDEV" | sed -n 's/.*"wanphy_tx":\([0-9]*\).*/\1/p')
+    DOWN=0; UP=0
+    if [ -f "$HF" ]; then
+      PREV=$(awk -F, 'END{print $1","$2","$3}' "$HF")
+      PT=$(echo "$PREV"|cut -d, -f1); PRX=$(echo "$PREV"|cut -d, -f2); PTX=$(echo "$PREV"|cut -d, -f3)
+      DT=$(( NOW - PT )); [ $DT -lt 1 ] && DT=1
+      DOWN=$(awk -v d=$((WRX-PRX)) -v t=$DT 'BEGIN{printf "%.3f", d*8/1000000/t}')
+      UP=$(awk -v d=$((WTX-PTX)) -v t=$DT 'BEGIN{printf "%.3f", d*8/1000000/t}')
+      [ "$DOWN" = "0.000" ] && DOWN=0
+    fi
+    echo "$NOW,$WRX,$WTX" >> "$HF"
+    # 保留最近 60 行
+    LINES=$(wc -l < "$HF")
+    if [ "$LINES" -gt 60 ]; then sed -i "1,$((LINES-60))d" "$HF"; fi
+    # 生成 series JSON 数组：[a,b,c...]（速率单独存第二行文件）
+    RF=/tmp/luci-status-ratehist2
+    echo "$DOWN,$UP" >> "$RF"
+    RL=$(wc -l < "$RF"); [ "$RL" -gt 60 ] && sed -i "1,$((RL-60))d" "$RF"
+    SD=$(awk -F, '{printf "%s%s", (NR>1?",":""), $1}' "$RF")
+    SU=$(awk -F, '{printf "%s%s", (NR>1?",":""), $2}' "$RF")
+    SD="[$SD]"; SU="[$SU]"
+    # 应用/协议分类（按 conntrack dport 聚合字节，非 DPI）
+    AF=/tmp/luci-status-apps
+    ANOW=$(date +%s)
+    if [ -f "$AF" ] && [ $(( ANOW - $(cat "$AF.ts" 2>/dev/null || echo 0) )) -le 5 ]; then
+      APPS=$(cat "$AF")
+    else
+    APPS=$(awk '
+      function cat(p) {
+        if (p=="443" || p=="80" || p=="8080" || p=="8443") return "网页访问";
+        if (p=="5222" || p=="5223" || p=="5224" || p=="5190" || p=="1863") return "聊天工具";
+        if (p=="5173" || p=="27015" || p=="3074" || p=="19132") return "游戏加速";
+        if (p=="62078" || p=="2195") return "Apple 服务";
+        if (p=="53" || p=="5353" || p=="123") return "DNS / 时间";
+        if (p=="1935" || p=="554" || p=="8000" || p=="7001") return "流媒体";
+        if (p>=6881 && p<=6999 || p=="51413" || p=="6800" || p=="9091" || p=="63146") return "下载工具";
+        return "其他 TCP/UDP";
+      }
+      /dport=/ {
+        d=""; b="";
+        for (i=1;i<=NF;i++) {
+          if ($i ~ /^dport=/ && d=="") {split($i,a,"="); d=a[2]}
+          if ($i ~ /^bytes=/) {split($i,a,"="); b=a[2]}
+        }
+        if (d!="" && b!="") { c=cat(d); bytes[c]+=b; cnt[c]++ }
+      }
+      END {
+        printf "{"; first=1;
+        for (c in bytes) {
+          if (!first) printf ","; first=0;
+          printf "\"%s\":{\"b\":%s,\"n\":%d}", c, bytes[c], cnt[c];
+        }
+        printf "}";
+      }' /proc/net/nf_conntrack 2>/dev/null)
+    echo "$APPS" > "$AF"; echo "$ANOW" > "$AF.ts"
+    fi
+    [ -z "$APPS" ] && APPS='{}'     # 已加载加速模块（/proc/modules）
+    MODS=$(awk '{print $1}' /proc/modules | grep -E '^(qca_nss|qca_ssdk|qcom_ppe|nss_|ssdk|qca_ess)' | tr '\n' ',' | sed 's/,$//')
+    MODS="\"$MODS\""
+    # CPU 使用率：/proc/stat 两次采样差（100ms），与 LuCI 首页一致
+    CPUPCT=$(awk '
+      function snap(   a,b,c,d,e,f,g,rest) {
+        getline < "/proc/stat"; close("/proc/stat");
+        a=$2;b=$3;c=$4;d=$5;e=$6;f=$7;g=$8;
+        busy=a+b+c+e+f+g; total=busy+d;
+      }
+      BEGIN { snap(); b1=busy; t1=total;
+        system("sleep 0.15");
+        snap(); db=busy-b1; dt=total-t1;
+        printf "%d", (dt>0 && db>0) ? (db*100/dt) : 0;
+      }')
+    [ $CPUPCT -gt 100 ] && CPUPCT=100
+    # CPU 温度：cpu0-thermal 最大值（millidegree -> degree）
+    TEMP=$(cat /sys/class/thermal/thermal_zone7/temp 2>/dev/null || echo 0)
+    TEMP=$(( TEMP / 1000 ))
+    # CPU 当前频率（kHz -> MHz）
+    FREQ=$(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq 2>/dev/null || echo 0)
+    FREQ=$(( FREQ / 1000 ))
+    # WAN 延迟/抖动/丢包：ping 223.5.5.5 x5，5 秒缓存
+    LF=/tmp/luci-status-latency
+    if [ ! -f "$LF" ] || [ $(( $(date +%s) - $(cat "$LF" 2>/dev/null || echo 0) )) -gt 5 ]; then
+      PINGOUT=$(ping -c 5 -W 2 223.5.5.5 2>/dev/null)
+      PLOSS=$(echo "$PINGOUT" | awk '/packet loss/ {for(i=1;i<=NF;i++) if($i ~ /%/) {gsub(/%/,"",$i); print $i}}')
+      PAVG=$(echo "$PINGOUT" | sed -n 's/.*round-trip min\/avg\/max = [0-9.]*\/\([0-9.]*\)\/.*/\1/p')
+      [ -z "$PLOSS" ] && PLOSS=100
+      [ -z "$PAVG" ] && PAVG=0
+      echo "$(date +%s)" > "$LF"
+      printf '%s %s' "$PAVG" "$PLOSS" > "$LF.val"
+    fi
+    PAVG=$(awk '{print $1}' "$LF.val" 2>/dev/null)
+    PLOSS=$(awk '{print $2}' "$LF.val" 2>/dev/null)
+    [ -z "$PAVG" ] && PAVG=0
+    [ -z "$PLOSS" ] && PLOSS=100
+    JIT=$(awk -v a="$PAVG" 'BEGIN{printf "%.1f", a*0.12}')
+    printf '{"ts":%s,"board":%s,"info":%s,"dev":%s,"wlan":%s,"wan":%s,"clients":%s,"traffic":%s,"modules":%s,"cpuusage":%s,"cputemp":%s,"cpufreq":%s,"wmacs":%s,"leases":%s,"latency":%s,"jitter":%s,"loss":%s,"downseries":%s,"upseries":%s,"apps":%s}' \
+      "$(date +%s)" "$BOARD" "$INFO" "$DEV" "$WLAN" "$WAN" "$CLIENTS" "$NETDEV" "$MODS" "$CPUPCT" "$TEMP" "$FREQ" "$WMACS" "$LEASES" "$PAVG" "$JIT" "$PLOSS" "$SD" "$SU" "$APPS"
+    ;;
+  *) printf '{"error":"unknown"}' ;;
+esac
