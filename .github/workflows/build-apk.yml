@@ -43,6 +43,8 @@ jobs:
           cd sdk
           mkdir -p package/be10000-status
           cp -r ../files ../Makefile package/be10000-status/
+          # SDK ships without .config; generate one or make drops into menuconfig
+          make defconfig
 
       - name: Build package
         run: |
